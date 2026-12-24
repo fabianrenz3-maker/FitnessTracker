@@ -41,4 +41,240 @@ body.alarm::after{content:"Pause vorbei";position:fixed;inset:0;display:grid;pla
 </div></div>
 <nav id="nav"></nav>
 <script>
-const $=id=>document.getEle
+const $=id=>document.getElementById(id);
+const iso=(d=new Date())=>`${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;
+const ago=(n,from)=>{const d=from?new Date(from+'T12:00'):new Date();d.setDate(d.getDate()-n);return iso(d)};
+const last7=()=>[6,5,4,3,2,1,0].map(n=>ago(n));
+const esc=s=>String(s??'').replace(/[&<>"']/g,c=>'&#'+c.charCodeAt(0)+';');
+const num=v=>parseFloat(String(v).replace(',','.'));
+const de=n=>String(n).replace('.',',');
+const E=(n,sets,reps)=>({n,sets,reps});
+const fresh=()=>({checkins:{},workouts:{},habits:{},garmin:[],ex:{
+Push:[E('Bankdrücken',4,8),E('Schulterdrücken',3,8),E('Schrägbankdrücken KH',3,10),E('Trizepsdrücken',3,12)],
+Pull:[E('Klimmzüge',4,8),E('Langhantelrudern',4,8),E('Face Pulls',3,15),E('Bizepscurls',3,12)],
+'Beine/GK':[E('Kniebeuge',4,6),E('Kreuzheben',3,5),E('Rumänisches Kreuzheben',3,8),E('Ausfallschritte',3,10)]}});
+const KEY='schichtkraft';
+let S=fresh();
+try{const raw=localStorage.getItem(KEY);if(raw){try{S={...S,...JSON.parse(raw)}}catch(e){localStorage.setItem(KEY+'_defekt',raw)}}}catch(e){}
+function save(){try{localStorage.setItem(KEY,JSON.stringify(S))}catch(e){alert('Speichern fehlgeschlagen. Bitte Backup exportieren.')}}
+try{const old=JSON.parse(localStorage.getItem('fitnessTracker_garminActivities_v1')||'[]');if(!S.garmin.length&&old.length)S.garmin=old.map(a=>garminItem(a.date,a.type,a.title,a.distanceKm)).filter(Boolean)}catch(e){}
+function garminItem(date,type,title,km){
+ const m=String(date).match(/(\d{4})-(\d\d)-(\d\d)/),g=String(date).match(/(\d\d?)\.(\d\d?)\.(\d{4})/);
+ const day=m?m[0]:g?`${g[3]}-${g[2].padStart(2,'0')}-${g[1].padStart(2,'0')}`:'';
+ if(!day)return null;
+ const t=String(type).toLowerCase();
+ const kind=/e-?bike|e-mountain|elektro/.test(t)?'E-Bike':/rad|cycl|bik/.test(t)?'Rad':/lauf|run/.test(t)?'Lauf':/geh|walk|hik|wander|marsch|ruck/.test(t)?'Marsch':'';
+ return{id:`${date}|${type}|${km}`,day,type,title,km,kind};
+}
+function cardio(d){
+ const g=S.garmin.filter(a=>a.day==d&&a.kind&&a.km);
+ if(g.length)return g.map(a=>({type:a.kind,km:a.km,feel:'mittel'}));
+ const c=S.checkins[d]?.cardio;return c?[c]:[];
+}
+function kmNum(raw){
+ let v=String(raw||'').replace(/[^\d.,]/g,'');
+ if(v.includes('.')&&v.includes(','))v=v.lastIndexOf(',')>v.lastIndexOf('.')?v.replace(/\./g,'').replace(',','.'):v.replace(/,/g,'');
+ else v=/^[1-9]\d{0,2},\d{3}$/.test(v)?v.replace(',',''):v.replace(',','.');
+ return parseFloat(v)||0;
+}
+function csvLine(line,sep){
+ const out=[];let cur='',q=false;
+ for(let i=0;i<line.length;i++){const c=line[i];
+  if(c=='"'){if(q&&line[i+1]=='"'){cur+='"';i++}else q=!q}
+  else if(c==sep&&!q){out.push(cur.trim());cur=''}else cur+=c}
+ out.push(cur.trim());return out;
+}
+function parseGarmin(text){
+ const lines=text.replace(/^\uFEFF/,'').split(/\r\n?|\n/).filter(l=>l.trim());
+ if(lines.length<2)return[];
+ const sep=lines[0].split(';').length>lines[0].split(',').length?';':',';
+ const head=csvLine(lines[0],sep).map(h=>h.toLowerCase());
+ const col=(...k)=>{for(const x of k){const i=head.findIndex(h=>h.includes(x));if(i>=0)return i}return-1};
+ const iT=col('aktivitätstyp','activity type','sport','typ'),iD=col('datum','date','start time'),iK=col('distanz','distance','strecke'),iN=col('titel','title','name');
+ if(iD<0||iK<0)return[];
+ return lines.slice(1).map(l=>{const c=csvLine(l,sep),type=c[iT]||'Aktivität';return garminItem(c[iD]||'',type,c[iN]||type,kmNum(c[iK]))}).filter(Boolean);
+}
+async function importGarmin(f){
+ if(!f)return;
+ let msg;
+ try{
+  const rows=parseGarmin(await f.text());
+  const map=new Map(S.garmin.map(a=>[a.id,a])),before=map.size;
+  rows.forEach(a=>map.has(a.id)||map.set(a.id,a));
+  S.garmin=[...map.values()];save();render();
+  msg=rows.length?`Importiert: ${map.size-before} neu, ${map.size} gesamt.`:'Keine passenden Zeilen erkannt. Prüfe die Spaltennamen der CSV.';
+ }catch(e){msg='Fehler beim Lesen: '+e.message}
+ $('gmsg').textContent=msg;
+}
+let tab=0,split='Push',ciDate=iso(),chartEx='Bankdrücken',chart;
+
+function ready(d=iso()){
+ const c=S.checkins[d];
+ if(!c)return{k:'',t:'Noch kein Check-in',tip:'Trage Schlaf und Schicht ein. Bis dahin normal trainieren.',why:''};
+ let p=100,why=[];
+ const cut=(n,t)=>{p-=n;why.push(t)};
+ if(c.sleep<5)cut(40,'sehr wenig Schlaf');else if(c.sleep<6)cut(25,'wenig Schlaf');else if(c.sleep<7)cut(10,'Schlaf unter 7 h');
+ if(c.shift=='Nacht')cut(20,'Nachtschicht');if(c.shift=='Tag')cut(10,'12h-Tagschicht');
+ const en=[0,40,25,10,0,0][c.energy];if(en)cut(en,'Energie '+c.energy+'/5');
+ let load=0;
+ [d,ago(1,d)].forEach(x=>{cardio(x).forEach(a=>load+=a.km*({Marsch:2,Lauf:1.5,'E-Bike':.4,Rad:.6}[a.type]||1)*(a.feel=='hart'?1.5:1))});
+ if(load>30)cut(25,'hohe Ausdauerlast');else if(load>15)cut(10,'Ausdauerlast');
+ const k=p<45||c.sleep<4.5?'r':p<70?'y':'g';
+ return{k,why:why.join(', '),t:{g:'Grün: bereit',y:'Gelb: dosieren',r:'Rot: erholen'}[k],
+ tip:{g:'Normal trainieren und steigern, wenn alle Wiederholungen sitzen.',y:'Deload: 1 Satz weniger pro Übung, Gewicht halten.',r:'1 Satz weniger und 10 % leichter, oder Ruhetag.'}[k]};
+}
+const amp=r=>`<div class="card amp ${r.k}"><h2>${r.t}</h2><p>${r.tip}</p><p class="mut">${esc(r.why)}</p></div>`;
+
+function history(n){return Object.keys(S.workouts).sort().filter(d=>S.workouts[d][n]?.length).map(d=>({d,sets:S.workouts[d][n]}))}
+function advise(x){
+ const h=history(x.n).filter(e=>e.d<iso()),k=ready().k;
+ if(!h.length)return{last:'Noch keine Werte',text:`Starte mit ${x.sets} × ${x.reps} bei etwa RPE 7.`,w:'',r:x.reps};
+ const base=[...h].reverse().find(e=>e.sets[0].a!='r')||h.at(-1);
+ const w=Math.max(...base.sets.map(s=>s.w)),top=base.sets.filter(s=>s.w==w);
+ const min=Math.min(...top.map(s=>s.r)),full=top.length>=x.sets&&min>=x.reps&&top.every(s=>!s.rpe||s.rpe<=9.5);
+ let nw=w,r=x.reps,text;
+ if(k=='r'){nw=Math.round(w*.9/2.5)*2.5;r=Math.min(min,x.reps);text=`Rot: ${x.sets-1||1} Sätze, ${w?de(nw)+' kg':'locker'} × ${r}`}
+ else if(k=='y'){r=Math.min(min,x.reps);text=`Gelb: ${x.sets-1||1} Sätze, Gewicht halten, × ${r}`}
+ else if(full){if(w){nw=w+2.5;text=`Steigern: +2,5 kg auf ${de(nw)} kg × ${r}`}else{r=min+1;text=`Steigern: +1 Wdh. auf ${r}`}}
+ else{r=min<x.reps?min+1:x.reps;text=min<x.reps?`Gewicht halten, +1 Wdh. auf ${r}`:`Gewicht halten, alle ${x.sets} Sätze sauber (RPE max. 9,5)`}
+ const l=h.at(-1);
+ return{last:l.d.split('-').reverse().join('.')+': '+l.sets.map(fmt).join(', '),text,w:nw,r};
+}
+const fmt=s=>`${de(s.w)} kg × ${s.r}${s.rpe?' @'+de(s.rpe):''}`;
+
+const views=[
+function dash(){
+ const days=last7(),t=iso(),h=S.habits[t]||{};
+ const lifts=days.filter(d=>Object.values(S.workouts[d]||{}).some(a=>a.length)).length;
+ const km=days.reduce((a,d)=>a+cardio(d).reduce((n,c)=>n+c.km,0),0);
+ const sl=days.map(d=>S.checkins[d]?.sleep).filter(v=>v!=null);
+ const names=[...new Set(Object.values(S.ex).flat().map(x=>x.n))];
+ if(!names.includes(chartEx))chartEx=names[0]||'';
+ const card=(v,l)=>`<div class="card"><div class="big">${v}</div><div class="mut">${l}</div></div>`;
+ return`<h1>Dashboard</h1>${amp(ready())}
+ <div class="grid">${card(lifts,'Krafteinheiten, 7 Tage')}${card(de(+km.toFixed(1)),'Ausdauer-km, 7 Tage')}${card(sl.length?de((sl.reduce((a,b)=>a+b,0)/sl.length).toFixed(1))+' h':'–','Ø Schlaf, 7 Tage')}${card([h.p,h.w,h.c].filter(Boolean).length+'/3','Heute abgehakt')}</div>
+ <div class="row">${[['p','Protein'],['w','Wasser'],['c','Kreatin']].map(([k,l])=>`<button class="${h[k]?'on':''}" aria-pressed="${!!h[k]}" onclick="habit('${k}')">${h[k]?'✓ ':''}${l}</button>`).join('')}</div>
+ <div class="card" style="margin-top:12px"><h2>Trend</h2><select aria-label="Übung" onchange="chartEx=this.value;render()">${names.map(n=>`<option ${n==chartEx?'selected':''}>${esc(n)}</option>`).join('')}</select><p class="mut" id="cinfo"></p><canvas id="cv" height="200"></canvas></div>`;
+},
+function checkin(){
+ const c=S.checkins[ciDate]||{},a=c.cardio||{};
+ const opt=(list,sel)=>list.map(v=>`<option ${v==sel?'selected':''}>${v}</option>`).join('');
+ return`<h1>Check-in</h1>${amp(ready(ciDate))}<div class="card">
+ <label for="cd">Datum</label><input id="cd" type="date" value="${ciDate}" onchange="ciDate=this.value||iso();render()">
+ <label for="cs">Schicht</label><select id="cs">${opt(['Tag','Nacht','Frei'],c.shift||'Frei')}</select>
+ <label for="cl">Schlaf in Stunden</label><input id="cl" inputmode="decimal" value="${c.sleep!=null?de(c.sleep):''}" placeholder="z. B. 6,5">
+ <label for="ce">Energie (1 leer, 5 top)</label><select id="ce">${opt([1,2,3,4,5],c.energy||3)}</select>
+ <label for="ct">Ausdauer (optional)</label><select id="ct">${opt(['Keine','Lauf','Marsch','E-Bike'],a.type)}</select>
+ <div class="row"><input id="ck" inputmode="decimal" placeholder="km" aria-label="Kilometer" value="${a.km?de(a.km):''}"><select id="cf" aria-label="Gefühl">${opt(['locker','mittel','hart'],a.feel||'mittel')}</select></div>
+ <div class="row"><button class="pri" onclick="saveCI()">Check-in speichern</button></div></div>`;
+},
+function lift(){
+ const r=ready(),day=S.workouts[iso()]||{};
+ return`<h1>Krafttraining</h1>${amp(r)}<div class="row">${Object.keys(S.ex).map((s,i)=>`<button class="${s==split?'on':''}" onclick="split=Object.keys(S.ex)[${i}];render()">${esc(s)}</button>`).join('')}</div><br>
+ ${(S.ex[split]||[]).map((x,i)=>{const a=advise(x),sets=day[x.n]||[],p=sets.at(-1)||{w:a.w,r:a.r,rpe:''};
+ return`<div class="card"><h2>${esc(x.n)} <span class="mut">${x.sets} × ${x.reps}</span></h2>
+ <p class="mut">Zuletzt ${esc(a.last)}</p><p style="color:var(--ac);font-weight:700">${a.text}</p>
+ ${sets.map((s,j)=>`<div class="row"><span>Satz ${j+1}: ${esc(fmt(s))}</span><button style="flex:0 0 56px" aria-label="Satz löschen" onclick="delSet(${i},${j})">✕</button></div>`).join('')}
+ <div class="row"><input id="w${i}" inputmode="decimal" placeholder="kg" aria-label="Gewicht in kg" value="${p.w===''?'':de(p.w)}"><input id="r${i}" inputmode="numeric" placeholder="Wdh." aria-label="Wiederholungen" value="${esc(p.r)}"><input id="p${i}" inputmode="decimal" placeholder="RPE" aria-label="RPE" value="${p.rpe?de(p.rpe):''}"></div>
+ <div class="row"><button class="pri" onclick="addSet(${i})">Satz speichern</button></div>
+ <details><summary>Übung bearbeiten</summary><input id="en${i}" value="${esc(x.n)}" aria-label="Name"><div class="row"><input id="es${i}" inputmode="numeric" value="${x.sets}" aria-label="Zielsätze"><input id="er${i}" inputmode="numeric" value="${x.reps}" aria-label="Zielwiederholungen"></div><div class="row"><button onclick="editEx(${i})">Änderung speichern</button><button onclick="delEx(this,${i})">Entfernen</button></div></details></div>`}).join('')}
+ <div class="card"><h2>Eigene Übung zu ${esc(split)}</h2><input id="nn" placeholder="Name" aria-label="Name"><div class="row"><input id="ns" inputmode="numeric" placeholder="Sätze" aria-label="Sätze"><input id="nr" inputmode="numeric" placeholder="Wdh." aria-label="Wiederholungen"></div><div class="row"><button onclick="addEx()">Übung hinzufügen</button></div></div>`;
+},
+function data(){
+ return`<h1>KI-Export und Daten</h1><div class="card"><button class="pri" onclick="copyReport()">Wochenbericht für KI kopieren</button><p class="mut" id="msg"></p><textarea readonly id="rep">${esc(report())}</textarea></div>
+ <div class="card"><h2>Garmin-Import</h2><label class="btn" style="color:var(--tx);font-size:1rem">Garmin-CSV auswählen<input type="file" accept=".csv,text/csv" hidden onchange="importGarmin(this.files[0])"></label><p class="mut" id="gmsg">${S.garmin.length} Aktivitäten gespeichert</p></div>
+ <div class="card"><h2>Backup</h2><button onclick="exportJSON()">Backup herunterladen (JSON)</button><label class="btn" style="color:var(--tx);font-size:1rem">Backup importieren (ersetzt alle Daten)<input type="file" accept=".json,application/json" hidden onchange="importJSON(this.files[0])"></label><p class="mut" id="imsg"></p></div>`;
+}];
+
+function render(){
+ chart?.destroy();chart=null;
+ $('app').innerHTML=views[tab]();
+ $('nav').innerHTML=['Dashboard','Check-in','Training','Daten'].map((n,i)=>`<button class="${i==tab?'on':''}" onclick="tab=${i};render();scrollTo(0,0)">${n}</button>`).join('');
+ $('timer').style.display=tab==2||end?'block':'none';
+ if(tab==0)draw();
+}
+function draw(){
+ const h=history(chartEx).slice(-20);
+ if(!window.Chart){$('cinfo').textContent='Chart braucht beim Laden eine Internetverbindung.';return}
+ if(!h.length){$('cinfo').textContent='Speichere im Training einen Satz, dann erscheint hier der Verlauf.';return}
+ const body=h.every(e=>e.sets.every(s=>!s.w));
+ chart=new Chart($('cv'),{type:'line',data:{labels:h.map(e=>e.d.slice(8)+'.'+e.d.slice(5,7)+'.'),datasets:[{label:body?'Max. Wiederholungen':'Top-Gewicht (kg)',data:h.map(e=>Math.max(...e.sets.map(s=>body?s.r:s.w))),borderColor:'#5cc8ff',backgroundColor:'#5cc8ff',pointRadius:5}]},options:{animation:false,plugins:{legend:{labels:{color:'#f5f7fa'}}},scales:{x:{ticks:{color:'#a9b4c4'}},y:{ticks:{color:'#a9b4c4'},grid:{color:'#2c3647'}}}}});
+}
+function habit(k){const h=S.habits[iso()]||={};h[k]=!h[k];save();render()}
+function saveCI(){
+ const sleep=num($('cl').value),type=$('ct').value,km=num($('ck').value);
+ if(!(sleep>=0&&sleep<=24))return alert('Bitte Schlaf zwischen 0 und 24 Stunden eintragen.');
+ if(type!='Keine'&&!(km>0))return alert('Bitte Kilometer für die Ausdauer eintragen.');
+ S.checkins[ciDate]={shift:$('cs').value,sleep,energy:+$('ce').value,cardio:type=='Keine'?null:{type,km,feel:$('cf').value}};
+ save();render();scrollTo(0,0);
+}
+function addSet(i){
+ const n=S.ex[split][i].n,w=num($('w'+i).value||0),r=parseInt($('r'+i).value),rpe=num($('p'+i).value)||'';
+ if(!(w>=0&&r>0))return alert('Bitte Gewicht (0 = Körpergewicht) und Wiederholungen eintragen.');
+ if(rpe!==''&&!(rpe>=1&&rpe<=10))return alert('RPE liegt zwischen 1 und 10.');
+ ((S.workouts[iso()]||={})[n]||=[]).push({w,r,rpe,a:ready().k});
+ save();render();
+}
+function delSet(i,j){S.workouts[iso()][S.ex[split][i].n].splice(j,1);save();render()}
+const taken=(n,old)=>n!=old&&(Object.values(S.ex).flat().some(x=>x.n==n)||history(n).length);
+function addEx(){
+ const n=$('nn').value.trim();if(!n)return alert('Bitte einen Namen eingeben.');
+ if(S.ex[split].some(x=>x.n==n))return alert('Diese Übung ist schon im Split.');
+ S.ex[split].push(E(n,parseInt($('ns').value)||3,parseInt($('nr').value)||8));save();render();
+}
+function editEx(i){
+ const x=S.ex[split][i],old=x.n,n=$('en'+i).value.trim()||old;
+ if(taken(n,old))return alert('Dieser Name wird schon verwendet.');
+ if(n!=old){Object.values(S.workouts).forEach(d=>{if(d[old]){d[n]=d[old];delete d[old]}});Object.values(S.ex).flat().forEach(e=>{if(e.n==old)e.n=n})}
+ x.sets=parseInt($('es'+i).value)||x.sets;x.reps=parseInt($('er'+i).value)||x.reps;save();render();
+}
+function delEx(b,i){if(!b.dataset.sure){b.dataset.sure=1;b.textContent='Wirklich entfernen?';return}S.ex[split].splice(i,1);save();render()}
+
+function report(){
+ let t='WOCHENBERICHT (letzte 7 Tage)\nBitte analysiere Training und Erholung (Kraftsport, 12h-Schichten) und gib Empfehlungen für nächste Woche.\n';
+ last7().forEach(d=>{
+  const c=S.checkins[d],h=S.habits[d]||{};
+  t+=`\n## ${new Date(d+'T12:00').toLocaleDateString('de-DE',{weekday:'short',day:'2-digit',month:'2-digit'})}\n`;
+  t+=c?`Schicht: ${c.shift} | Schlaf: ${de(c.sleep)} h | Energie: ${c.energy}/5 | Readiness: ${ready(d).t}\n`:'Kein Check-in\n';
+  cardio(d).forEach(a=>t+=`Ausdauer: ${a.type} ${de(a.km)} km\n`);
+  Object.entries(S.workouts[d]||{}).forEach(([n,s])=>{if(s.length)t+=`- ${n}: ${s.map(fmt).join('; ')}\n`});
+  t+=`Protein: ${h.p?'ja':'nein'}, Wasser: ${h.w?'ja':'nein'}, Kreatin: ${h.c?'ja':'nein'}\n`;
+ });
+ return t;
+}
+async function copyReport(){
+ let ok=false;
+ try{await navigator.clipboard.writeText($('rep').value);ok=true}catch(e){$('rep').select();ok=document.execCommand('copy')}
+ $('msg').textContent=ok?'Wochenbericht kopiert.':'Kopieren blockiert. Bitte den Text unten markieren und kopieren.';
+}
+function exportJSON(){
+ const a=document.createElement('a');
+ a.href=URL.createObjectURL(new Blob([JSON.stringify(S,null,2)],{type:'application/json'}));
+ a.download=`fitness-backup-${iso()}.json`;a.click();setTimeout(()=>URL.revokeObjectURL(a.href),5000);
+}
+async function importJSON(f){
+ if(!f)return;
+ try{
+  const d=JSON.parse(await f.text());
+  if(!['checkins','workouts','habits','ex'].every(k=>d[k]&&typeof d[k]=='object'))throw 0;
+  S={...fresh(),...d};split=Object.keys(S.ex)[0];save();render();$('imsg').textContent='Backup importiert.';
+ }catch(e){$('imsg').textContent='Import fehlgeschlagen: keine gültige Backup-Datei.'}
+}
+
+let end=0,iv,ac;
+const show=s=>$('clock').textContent=Math.floor(s/60)+':'+String(s%60).padStart(2,'0');
+function timer(s){
+ stopT();end=Date.now()+s*1000;show(s);
+ try{ac||=new AudioContext();ac.resume()}catch(e){}
+ iv=setInterval(()=>{
+  const left=Math.max(0,Math.ceil((end-Date.now())/1000));show(left);
+  if(!left){clearInterval(iv);document.body.classList.add('alarm');navigator.vibrate?.([300,150,300]);
+   try{const o=ac.createOscillator();o.connect(ac.destination);o.frequency.value=880;o.start();o.stop(ac.currentTime+.6)}catch(e){}
+   setTimeout(stopT,5000)}
+ },250);
+}
+function stopT(){clearInterval(iv);end=0;document.body.classList.remove('alarm');show(0);if(tab!=2)$('timer').style.display='none'}
+render();
+</script>
+</body>
+</html>
